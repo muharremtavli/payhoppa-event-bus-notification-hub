@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: pip install -r backend/requirements-dev.txt aws-sam-cli
+      - name: Run pytest
+        run: pytest backend/tests -v
+      - name: Validate SAM template
+        env:
+          AWS_DEFAULT_REGION: eu-central-1
+          AWS_ACCESS_KEY_ID: dummy
+          AWS_SECRET_ACCESS_KEY: dummy
+        run: sam validate --lint -t infrastructure/template.yaml --region eu-central-1
+      - name: Check frontend syntax
+        run: node --check frontend/app.js

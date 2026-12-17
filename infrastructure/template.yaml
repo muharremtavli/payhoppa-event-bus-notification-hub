@@ -1,0 +1,186 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: PayHoppa Event Bus & Merchant Notification Hub (eu-central-1, Always Free)
+
+Parameters:
+  SigningSecret:
+    Type: String
+    NoEcho: true
+    Default: change-me-payhoppa-secret
+    Description: HMAC-SHA256 signing secret for webhook deliveries
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 15
+    MemorySize: 128
+    Architectures: [x86_64]
+
+Resources:
+  PayHoppaEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: PayHoppaEventBus
+
+  NotificationDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  MerchantDeliveryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDLQ.Arn
+        maxReceiveCount: 3
+
+  PriorityAlertQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDLQ.Arn
+        maxReceiveCount: 3
+
+  EventBridgeToSqsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref MerchantDeliveryQueue
+        - !Ref PriorityAlertQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource:
+              - !GetAtt MerchantDeliveryQueue.Arn
+              - !GetAtt PriorityAlertQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !GetAtt PaymentSettledRule.Arn
+                  - !GetAtt HighRiskSecurityRule.Arn
+
+  PaymentSettledRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref PayHoppaEventBus
+      EventPattern:
+        detail-type:
+          - payment.settled
+          - settlement.completed
+      Targets:
+        - Id: MerchantDeliveryTarget
+          Arn: !GetAtt MerchantDeliveryQueue.Arn
+
+  HighRiskSecurityRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref PayHoppaEventBus
+      EventPattern:
+        $or:
+          - detail-type:
+              - fraud.blocked
+          - detail:
+              amount:
+                - numeric: ['>', 10000]
+      Targets:
+        - Id: PriorityAlertTarget
+          Arn: !GetAtt PriorityAlertQueue.Arn
+
+  EventDeliveryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+
+  EventPublisherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/src/
+      Handler: publisher_handler.lambda_handler
+      Environment:
+        Variables:
+          EVENT_BUS_NAME: !Ref PayHoppaEventBus
+          TABLE_NAME: !Ref EventDeliveryTable
+          MERCHANT_QUEUE_URL: !Ref MerchantDeliveryQueue
+          PRIORITY_QUEUE_URL: !Ref PriorityAlertQueue
+          DLQ_URL: !Ref NotificationDLQ
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: events:PutEvents
+              Resource: !GetAtt PayHoppaEventBus.Arn
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EventDeliveryTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt MerchantDeliveryQueue.QueueName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt PriorityAlertQueue.QueueName
+        - SQSPollerPolicy:
+            QueueName: !GetAtt NotificationDLQ.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: sqs:DeleteMessage
+              Resource: !GetAtt NotificationDLQ.Arn
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ['*']
+          AllowMethods: ['*']
+          AllowHeaders: ['*']
+
+  DeliveryWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/src/
+      Handler: dispatcher_worker.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref EventDeliveryTable
+          SIGNING_SECRET: !Ref SigningSecret
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EventDeliveryTable
+      Events:
+        MerchantQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MerchantDeliveryQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+        PriorityQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PriorityAlertQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+Outputs:
+  EventHubApiUrl:
+    Description: Function URL of the event publisher API
+    Value: !GetAtt EventPublisherFunctionUrl.FunctionUrl
+  EventBusName:
+    Value: !Ref PayHoppaEventBus
+  DeliveryQueueUrl:
+    Value: !Ref MerchantDeliveryQueue
+  DlqUrl:
+    Value: !Ref NotificationDLQ
+  TableName:
+    Value: !Ref EventDeliveryTable
